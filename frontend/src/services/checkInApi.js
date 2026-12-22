@@ -48,21 +48,40 @@ export const getParticipantQr = async (eventId, participantId) => {
 
 /**
  * Process a QR scanner token (Admin + Scanner).
+ * Passes eventId and rawScan so ACM ID card verification URLs (/verify/<id>)
+ * are verified against the active event's registrations & membership status.
  */
-export const scanCheckIn = async (qrToken) => {
-    const response = await api.post("/checkin/scan", { qrToken });
+export const scanCheckIn = async (qrToken, eventId = null, rawScan = "") => {
+    const response = await api.post("/checkin/scan", {
+        qrToken,
+        eventId: eventId || undefined,
+        rawScan: rawScan || undefined,
+    });
     return response.data;
 };
 
 /**
  * Manual participant Check-In fallback (Admin + Scanner).
- * Universal identifier: participantId (ACE ID or Email).
+ * Supports ACM Member (ACM ID) and Non-ACM (Regd ID).
  */
-export const manualCheckIn = async ({ eventId, participantId, sessionId }) => {
+export const manualCheckIn = async ({ eventId, participantId, sessionId, memberType }) => {
     const response = await api.post("/checkin/manual", {
         eventId,
         participantId: String(participantId).trim(),
         sessionId,
+        memberType: memberType || undefined,
+    });
+    return response.data;
+};
+
+/**
+ * Admin-only session-wise Present / Absent toggle from Check-In Records.
+ */
+export const updateSessionAttendance = async ({ eventId, participantId, sessionId, checkedIn }) => {
+    const response = await api.patch(`/checkin/${eventId}/attendance`, {
+        participantId: String(participantId).trim(),
+        sessionId,
+        checkedIn,
     });
     return response.data;
 };

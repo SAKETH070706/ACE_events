@@ -3,6 +3,11 @@ import QRCode from "qrcode";
 import mongoose from "mongoose";
 import CheckIn from "../models/CheckIn.js";
 import Event from "../models/Event.js";
+import {
+    cleanMemberId,
+    parseScannedQr,
+    resolveIsMember,
+} from "../utils/participantHelpers.js";
 
 
 // ============================================================
@@ -41,15 +46,19 @@ const getParticipantIdentity = (participant = {}) => {
     }
 
     // Must match recipientService.normalizePeople()'s normalization
-    // exactly (uppercase), or a CheckIn created through one code path
-    // won't be found by a lookup computed through the other.
-    const aceId = String(participant.aceId || "").trim().toUpperCase();
+    // exactly (uppercase, ignoring placeholders like "N/A" / "NONE").
+    const aceId = cleanMemberId(participant.aceId || participant.acmId || "");
+    const isMember = resolveIsMember({
+        ...participant,
+        acmId: aceId,
+    });
 
-    if (aceId) {
+    if (isMember) {
         return {
-            participantId: aceId,
-            aceId,
+            participantId: aceId || email,
+            aceId: aceId || null,
             memberType: "ace",
+            isMember: true,
         };
     }
 
@@ -57,8 +66,32 @@ const getParticipantIdentity = (participant = {}) => {
         participantId: email,
         aceId: null,
         memberType: "non-ace",
+        isMember: false,
     };
 };
+
+const escapeRegex = (value = "") =>
+    String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+const buildVerificationPayload = ({
+    isRegistered,
+    isMember,
+    scanSource = "direct",
+    verifyId = null,
+    source = "checkIn",
+}) => ({
+    isRegistered: Boolean(isRegistered),
+    isMember: typeof isMember === "boolean" ? isMember : null,
+    memberLabel:
+        typeof isMember === "boolean"
+            ? isMember
+                ? "ACM Member"
+                : "Non-ACM"
+            : "Unknown",
+    scanSource,
+    verifyId: verifyId || null,
+    source,
+});
 
 
 // ============================================================
@@ -303,9 +336,25 @@ export const createCheckInForParticipant = async ({
 
 
     /*
-     * Return existing record.
+     * Return existing record (backfilling verifyId/member status if newly provided).
      */
     if (checkIn) {
+        let dirty = false;
+        if (participant.verifyId && !checkIn.verifyId) {
+            checkIn.verifyId = String(participant.verifyId).trim();
+            dirty = true;
+        }
+        if (participant.regNo && !checkIn.regNo) {
+            checkIn.regNo = String(participant.regNo).trim().toUpperCase();
+            dirty = true;
+        }
+        if (participant.isRegistered === false && checkIn.isRegistered !== false) {
+            checkIn.isRegistered = false;
+            dirty = true;
+        }
+        if (dirty) {
+            await checkIn.save();
+        }
         return checkIn;
     }
 
@@ -346,6 +395,17 @@ export const createCheckInForParticipant = async ({
         participantId,
 
         aceId,
+
+        regNo: participant.regNo ? String(participant.regNo).trim().toUpperCase() : null,
+
+        verifyId: participant.verifyId ? String(participant.verifyId).trim() : null,
+
+        isRegistered: participant.isRegistered !== false,
+
+        registrationSource:
+            participant.registrationSource ||
+            event.checkIn?.participantSource ||
+            null,
 
         memberType,
 
@@ -540,10 +600,10 @@ export const recalculateAttendance = async (
     const attendancePercentage =
         totalSessions > 0
             ? Math.round(
-                  (attendedSessions /
-                      totalSessions) *
-                      100
-              )
+                (attendedSessions /
+                    totalSessions) *
+                100
+            )
             : 0;
 
 
@@ -583,86 +643,170 @@ export const recalculateAttendance = async (
  */
 export const processCheckIn = async ({
     qrToken,
+    eventId = null,
+    rawScan = "",
 }) => {
-    if (!qrToken) {
+    const scanInput = rawScan || qrToken;
+    if (!scanInput) {
         throw new Error("QR token is required.");
     }
 
-    // Clean token if full URL was scanned (e.g. from Xcelerate pass QR or checkin URL)
-    let cleanToken = String(qrToken).trim();
-    if (cleanToken.includes("/verify/")) {
-        cleanToken = cleanToken.split("/verify/")[1].split("?")[0].split("/")[0].trim();
-    } else if (cleanToken.includes("/checkin/scan/")) {
-        cleanToken = cleanToken.split("/checkin/scan/")[1].split("?")[0].split("/")[0].trim();
-    }
+    const scanInfo = parseScannedQr(scanInput);
+    const cleanToken = scanInfo.token;
+    const rawTrimmed = scanInfo.raw;
 
-    /*
-     * 1. Find participant using clean QR token, raw token, or participantId (Reg No).
-     */
-    const checkIn =
-        await CheckIn.findOne({
-            $or: [
-                { qrToken: cleanToken },
-                { qrToken: String(qrToken).trim() },
-                { participantId: cleanToken },
-            ],
-        });
-
-
-    if (!checkIn) {
+    if (!cleanToken) {
         return {
             success: false,
-
             code: "INVALID_QR",
-
-            message:
-                "Invalid or unrecognized QR code.",
+            message: "Invalid or empty QR code.",
+            verification: buildVerificationPayload({
+                isRegistered: false,
+                isMember: null,
+                scanSource: scanInfo.scanSource,
+            }),
         };
     }
 
+    // Validate and resolve event scope when provided (strongly recommended for multi-event ACM ID cards)
+    let scopedEvent = null;
+    if (eventId) {
+        if (!mongoose.Types.ObjectId.isValid(eventId)) {
+            return {
+                success: false,
+                code: "INVALID_EVENT_ID",
+                message: "Invalid Event ID provided.",
+            };
+        }
+        scopedEvent = await Event.findById(eventId);
+        if (!scopedEvent) {
+            return {
+                success: false,
+                code: "EVENT_NOT_FOUND",
+                message: "Selected event was not found.",
+            };
+        }
+    }
+
+    const tokenCI = new RegExp(`^${escapeRegex(cleanToken)}$`, "i");
+    const upperToken = cleanToken.toUpperCase();
+    const lowerToken = cleanToken.toLowerCase();
+
+    const identityFilter = {
+        $or: [
+            { qrToken: cleanToken },
+            { qrToken: rawTrimmed },
+            { verifyId: tokenCI },
+            { participantId: cleanToken },
+            { participantId: upperToken },
+            { participantId: lowerToken },
+            { aceId: upperToken },
+            { email: lowerToken },
+        ],
+    };
+
+    const checkInQuery = scopedEvent
+        ? { eventId: scopedEvent._id, ...identityFilter }
+        : identityFilter;
 
     /*
-     * 2. Find event.
+     * 1. Find participant in CheckIn records for this event.
      */
-    const event =
-        await Event.findById(
-            checkIn.eventId
-        );
+    const checkIn = await CheckIn.findOne(checkInQuery);
+    const dataSource = "checkIn";
 
+    if (!checkIn) {
+        if (scopedEvent && scanInfo.scanSource === "acm_card") {
+            return {
+                success: false,
+                code: "NOT_REGISTERED",
+                message: `ACM ID card not registered for ${scopedEvent.eventName}.`,
+                verification: buildVerificationPayload({
+                    isRegistered: false,
+                    isMember: null,
+                    scanSource: "acm_card",
+                    verifyId: cleanToken,
+                    source: "checkIn",
+                }),
+            };
+        }
+
+        return {
+            success: false,
+            code: "INVALID_QR",
+            message: scopedEvent
+                ? `QR code not found or not registered for ${scopedEvent.eventName}.`
+                : "Invalid or unrecognized QR code.",
+            verification: buildVerificationPayload({
+                isRegistered: false,
+                isMember: null,
+                scanSource: scanInfo.scanSource,
+                verifyId: scanInfo.scanSource === "acm_card" ? cleanToken : null,
+                source: "checkIn",
+            }),
+        };
+    }
+
+    /*
+     * 3. Find event.
+     */
+    const event = scopedEvent || (await Event.findById(checkIn.eventId));
 
     if (!event) {
         return {
             success: false,
-
             code: "EVENT_NOT_FOUND",
-
-            message:
-                "Event associated with this QR was not found.",
+            message: "Event associated with this QR was not found.",
         };
     }
 
+    const isMember = checkIn.memberType === "ace";
+    const verification = buildVerificationPayload({
+        isRegistered: checkIn.isRegistered !== false,
+        isMember,
+        scanSource: scanInfo.scanSource,
+        verifyId:
+            checkIn.verifyId ||
+            (scanInfo.scanSource === "acm_card" ? cleanToken : null),
+        source: dataSource,
+    });
 
     /*
-     * 3. Check whether check-in is enabled.
+     * 4. Reject explicitly unregistered records.
+     */
+    if (checkIn.isRegistered === false) {
+        return {
+            success: false,
+            code: "NOT_REGISTERED",
+            message: `${checkIn.name} is NOT registered for ${event.eventName}.`,
+            participant: {
+                participantId: checkIn.participantId,
+                aceId: checkIn.aceId,
+                verifyId: checkIn.verifyId || null,
+                memberType: checkIn.memberType,
+                name: checkIn.name,
+                email: checkIn.email,
+            },
+            verification,
+        };
+    }
+
+    /*
+     * 5. Check whether check-in is enabled.
      */
     if (!event.checkIn?.enabled) {
         return {
             success: false,
-
             code: "CHECKIN_DISABLED",
-
-            message:
-                "Check-in is not enabled for this event.",
+            message: "Check-in is not enabled for this event.",
+            verification,
         };
     }
 
-
     /*
-     * 4. Determine active session (Strict window + 30 min grace).
+     * 6. Determine active session (Strict window + 30 min grace).
      */
-    const currentSession =
-        getCurrentSession(event);
-
+    const currentSession = getCurrentSession(event);
 
     if (!currentSession) {
         const inactiveReason = getInactiveSessionReason(event);
@@ -670,170 +814,114 @@ export const processCheckIn = async ({
             success: false,
             code: inactiveReason.code,
             message: inactiveReason.message,
+            participant: {
+                participantId: checkIn.participantId,
+                aceId: checkIn.aceId,
+                verifyId: checkIn.verifyId || null,
+                memberType: checkIn.memberType,
+                name: checkIn.name,
+                email: checkIn.email,
+            },
+            verification,
         };
     }
 
-
     /*
-     * 5. Find or initialize matching participant session.
+     * 7. Find or initialize matching participant session.
      */
-    let attendanceSession =
-        checkIn.sessions.find(
-            (session) =>
-                session.sessionId ===
-                currentSession.sessionId
-        );
-
+    let attendanceSession = checkIn.sessions.find(
+        (session) => session.sessionId === currentSession.sessionId
+    );
 
     if (!attendanceSession) {
-        attendanceSession = {
+        checkIn.sessions.push({
             sessionId: currentSession.sessionId,
             date: currentSession.date,
             sessionName: currentSession.name,
             checkedIn: false,
             checkedInAt: null,
             method: "qr",
-        };
-        checkIn.sessions.push(attendanceSession);
+        });
+        // Re-grab the Mongoose subdocument so subsequent mutations persist on save()
+        attendanceSession = checkIn.sessions[checkIn.sessions.length - 1];
     }
 
-
     /*
-     * 6. Prevent duplicate scanning.
+     * 8. Prevent duplicate scanning.
      */
     if (attendanceSession.checkedIn) {
         return {
             success: false,
-
             code: "ALREADY_CHECKED_IN",
-
-            message:
-                "Participant is already checked in for this session.",
-
+            message: "Participant is already checked in for this session.",
             participant: {
-                participantId:
-                    checkIn.participantId,
-
-                aceId:
-                    checkIn.aceId,
-
-                memberType:
-                    checkIn.memberType,
-
-                name:
-                    checkIn.name,
-
-                email:
-                    checkIn.email,
+                participantId: checkIn.participantId,
+                aceId: checkIn.aceId,
+                verifyId: checkIn.verifyId || null,
+                memberType: checkIn.memberType,
+                name: checkIn.name,
+                email: checkIn.email,
             },
-
             session: {
-                sessionId:
-                    currentSession.sessionId,
-
-                name:
-                    currentSession.name,
-
-                date:
-                    currentSession.date,
+                sessionId: currentSession.sessionId,
+                name: currentSession.name,
+                date: currentSession.date,
             },
-
             attendance: {
-                attendedSessions:
-                    checkIn.attendedSessions,
-
-                totalSessions:
-                    checkIn.totalSessions,
-
-                percentage:
-                    checkIn.attendancePercentage,
-
-                eligible:
-                    checkIn.eligible,
+                attendedSessions: checkIn.attendedSessions,
+                totalSessions: checkIn.totalSessions,
+                percentage: checkIn.attendancePercentage,
+                eligible: checkIn.eligible,
             },
+            verification,
         };
     }
 
-
     /*
-     * 7. Record attendance.
+     * 9. Record attendance (and remember verifyId if scanned from ACM ID card).
      */
+    if (scanInfo.scanSource === "acm_card" && !checkIn.verifyId) {
+        checkIn.verifyId = cleanToken;
+    }
+
     attendanceSession.checkedIn = true;
-
-    attendanceSession.checkedInAt =
-        new Date();
-
+    attendanceSession.checkedInAt = new Date();
     attendanceSession.method = "qr";
 
-
     /*
-     * 8. Recalculate attendance.
+     * 10. Recalculate attendance.
      */
-    await recalculateAttendance(
-        checkIn,
-        event
-    );
-
+    await recalculateAttendance(checkIn, event);
 
     /*
-     * 9. Return useful information
-     *    to scanner UI.
+     * 11. Return useful information to scanner UI.
      */
     return {
         success: true,
-
         code: "CHECKED_IN",
-
-        message:
-            "Participant checked in successfully.",
-
+        message: "Participant checked in successfully.",
         participant: {
-            participantId:
-                checkIn.participantId,
-
-            aceId:
-                checkIn.aceId,
-
-            memberType:
-                checkIn.memberType,
-
-            name:
-                checkIn.name,
-
-            email:
-                checkIn.email,
+            participantId: checkIn.participantId,
+            aceId: checkIn.aceId,
+            verifyId: checkIn.verifyId || null,
+            memberType: checkIn.memberType,
+            name: checkIn.name,
+            email: checkIn.email,
         },
-
         session: {
-            sessionId:
-                currentSession.sessionId,
-
-            name:
-                currentSession.name,
-
-            date:
-                currentSession.date,
-
-            startTime:
-                currentSession.startTime,
-
-            endTime:
-                currentSession.endTime,
+            sessionId: currentSession.sessionId,
+            name: currentSession.name,
+            date: currentSession.date,
+            startTime: currentSession.startTime,
+            endTime: currentSession.endTime,
         },
-
         attendance: {
-            attendedSessions:
-                checkIn.attendedSessions,
-
-            totalSessions:
-                checkIn.totalSessions,
-
-            percentage:
-                checkIn.attendancePercentage,
-
-            eligible:
-                checkIn.eligible,
+            attendedSessions: checkIn.attendedSessions,
+            totalSessions: checkIn.totalSessions,
+            percentage: checkIn.attendancePercentage,
+            eligible: checkIn.eligible,
         },
+        verification,
     };
 };
 
@@ -857,6 +945,7 @@ export const processManualCheckIn = async ({
     eventId,
     participantId,
     sessionId,
+    memberType = null,
 }) => {
     if (!eventId) {
         return {
@@ -874,11 +963,23 @@ export const processManualCheckIn = async ({
         };
     }
 
+    const requestedType =
+        memberType === "acm" || memberType === "ace"
+            ? "ace"
+            : memberType === "non-acm" || memberType === "non-ace"
+                ? "non-ace"
+                : null;
+
     if (!participantId) {
         return {
             success: false,
             code: "PARTICIPANT_NOT_FOUND",
-            message: "Participant ID is required.",
+            message:
+                requestedType === "ace"
+                    ? "ACM ID is required."
+                    : requestedType === "non-ace"
+                        ? "Regd ID is required."
+                        : "Participant ID is required.",
         };
     }
 
@@ -931,64 +1032,90 @@ export const processManualCheckIn = async ({
 
     const rawParticipantId = String(participantId).trim();
 
-    // Same rule as recipientService.normalizePeople() /
-    // getParticipantIdentity(): email-shaped input is lowercased,
-    // everything else (an ACE ID) is uppercased.
     const normalizedParticipantId = rawParticipantId.includes("@")
         ? rawParticipantId.toLowerCase()
         : rawParticipantId.toUpperCase();
 
+    const rawCI = new RegExp(`^${escapeRegex(rawParticipantId)}$`, "i");
+
     /*
-     * 4. Find participant using the
-     * universal participant identity.
+     * 4. Find participant in CheckIn records for this event.
      */
-    const checkIn = await CheckIn.findOne({
+    let checkIn = await CheckIn.findOne({
         eventId: event._id,
         $or: [
             { participantId: normalizedParticipantId },
+            { aceId: normalizedParticipantId },
+            { regNo: normalizedParticipantId },
+            { verifyId: rawCI },
             { email: rawParticipantId.toLowerCase() },
-            { qrToken: rawParticipantId }
-        ]
+            { qrToken: rawParticipantId },
+        ],
     });
+    const dataSource = "checkIn";
 
     if (!checkIn) {
         return {
             success: false,
             code: "PARTICIPANT_NOT_FOUND",
-            message: "Participant was not found for this event.",
+            message:
+                requestedType === "ace"
+                    ? `No participant with ACM ID "${rawParticipantId}" was found for ${event.eventName}.`
+                    : requestedType === "non-ace"
+                        ? `No participant with Regd ID "${rawParticipantId}" was found for ${event.eventName}.`
+                        : "Participant was not found for this event.",
         };
     }
 
     /*
-     * 5. Find or initialize participant's attendance session.
+     * 6. Find or initialize participant's attendance session.
      */
     let attendanceSession = checkIn.sessions.find(
         (session) => session.sessionId === sessionId
     );
 
     if (!attendanceSession) {
-        attendanceSession = {
+        checkIn.sessions.push({
             sessionId: eventSession.sessionId,
             date: eventSession.date,
             sessionName: eventSession.name,
             checkedIn: false,
             checkedInAt: null,
             method: "manual",
-        };
-        checkIn.sessions.push(attendanceSession);
+        });
+        // Re-grab the Mongoose subdocument so subsequent mutations persist on save()
+        attendanceSession = checkIn.sessions[checkIn.sessions.length - 1];
     }
 
+    const isMember = checkIn.memberType === "ace";
+    const verification = buildVerificationPayload({
+        isRegistered: checkIn.isRegistered !== false,
+        isMember,
+        scanSource: "manual",
+        verifyId: checkIn.verifyId || null,
+        source: dataSource,
+    });
+
+    const typeNote =
+        requestedType && requestedType !== checkIn.memberType
+            ? isMember
+                ? " (Note: This student is actually an ACM Member.)"
+                : " (Note: This student is actually Non-ACM.)"
+            : "";
+
     /*
-     * 6. Prevent duplicate attendance.
+     * 7. Prevent duplicate attendance.
      */
     if (attendanceSession.checkedIn) {
         return {
             success: false,
             code: "ALREADY_CHECKED_IN",
-            message: "Participant is already checked in for this session.",
+            message: `Participant is already checked in for this session.${typeNote}`,
             participant: {
                 participantId: checkIn.participantId,
                 aceId: checkIn.aceId,
+                regNo: checkIn.regNo || null,
+                verifyId: checkIn.verifyId || null,
                 memberType: checkIn.memberType,
                 name: checkIn.name,
                 email: checkIn.email,
@@ -1004,28 +1131,31 @@ export const processManualCheckIn = async ({
                 percentage: checkIn.attendancePercentage,
                 eligible: checkIn.eligible,
             },
+            verification,
         };
     }
 
     /*
-     * 7. Mark manual attendance.
+     * 8. Mark manual attendance.
      */
     attendanceSession.checkedIn = true;
     attendanceSession.checkedInAt = new Date();
     attendanceSession.method = "manual";
 
     /*
-     * 8. Recalculate attendance.
+     * 9. Recalculate attendance.
      */
     await recalculateAttendance(checkIn, event);
 
     return {
         success: true,
         code: "CHECKED_IN",
-        message: "Participant manually checked in successfully.",
+        message: `Participant manually checked in successfully.${typeNote}`,
         participant: {
             participantId: checkIn.participantId,
             aceId: checkIn.aceId,
+            regNo: checkIn.regNo || null,
+            verifyId: checkIn.verifyId || null,
             memberType: checkIn.memberType,
             name: checkIn.name,
             email: checkIn.email,
@@ -1041,5 +1171,132 @@ export const processManualCheckIn = async ({
             percentage: checkIn.attendancePercentage,
             eligible: checkIn.eligible,
         },
+        verification,
     };
-};
+};
+
+
+// ============================================================
+// ADMIN OVERRIDE: MARK PRESENT / ABSENT SESSION-WISE
+// ============================================================
+
+/*
+ * Allows an admin to mark a participant present or absent for a
+ * specific session from the EventDetails Check-In Records table,
+ * without disturbing QR scanning, QR generation, or session time windows.
+ */
+export const setSessionAttendance = async ({
+    eventId,
+    participantId,
+    sessionId,
+    checkedIn,
+}) => {
+    if (!eventId || !mongoose.Types.ObjectId.isValid(eventId)) {
+        return {
+            success: false,
+            code: "EVENT_NOT_FOUND",
+            message: "Valid Event ID is required.",
+        };
+    }
+
+    if (!participantId || !sessionId) {
+        return {
+            success: false,
+            code: "INVALID_REQUEST",
+            message: "Participant ID and Session ID are required.",
+        };
+    }
+
+    if (typeof checkedIn !== "boolean") {
+        return {
+            success: false,
+            code: "INVALID_REQUEST",
+            message: "checkedIn must be a boolean (true or false).",
+        };
+    }
+
+    const event = await Event.findById(eventId);
+    if (!event) {
+        return {
+            success: false,
+            code: "EVENT_NOT_FOUND",
+            message: "Event was not found.",
+        };
+    }
+
+    const eventSession = event.checkIn?.sessions?.find(
+        (session) => session.sessionId === sessionId
+    );
+    if (!eventSession) {
+        return {
+            success: false,
+            code: "SESSION_NOT_FOUND",
+            message: "Session was not found for this event.",
+        };
+    }
+
+    const rawParticipantId = String(participantId).trim();
+    const normalizedParticipantId = rawParticipantId.includes("@")
+        ? rawParticipantId.toLowerCase()
+        : rawParticipantId.toUpperCase();
+
+    const checkIn = await CheckIn.findOne({
+        eventId: event._id,
+        $or: [
+            { participantId: rawParticipantId },
+            { participantId: normalizedParticipantId },
+            { aceId: normalizedParticipantId },
+            { regNo: normalizedParticipantId },
+            { email: rawParticipantId.toLowerCase() },
+        ],
+    });
+
+    if (!checkIn) {
+        return {
+            success: false,
+            code: "PARTICIPANT_NOT_FOUND",
+            message: "Participant was not found for this event.",
+        };
+    }
+
+    let attendanceSession = checkIn.sessions.find(
+        (session) => session.sessionId === sessionId
+    );
+
+    if (!attendanceSession) {
+        checkIn.sessions.push({
+            sessionId: eventSession.sessionId,
+            date: eventSession.date,
+            sessionName: eventSession.name,
+            checkedIn: false,
+            checkedInAt: null,
+            method: "manual",
+        });
+        // Re-grab the Mongoose subdocument so subsequent mutations persist on save()
+        attendanceSession = checkIn.sessions[checkIn.sessions.length - 1];
+    }
+
+    if (checkedIn) {
+        // Keep original QR timestamp/method if already checked in via QR
+        if (!attendanceSession.checkedIn) {
+            attendanceSession.checkedIn = true;
+            attendanceSession.checkedInAt = new Date();
+            attendanceSession.method = "manual";
+        }
+    } else {
+        attendanceSession.checkedIn = false;
+        attendanceSession.checkedInAt = null;
+        attendanceSession.method = "manual";
+    }
+
+    await recalculateAttendance(checkIn, event);
+
+    return {
+        success: true,
+        code: checkedIn ? "MARKED_PRESENT" : "MARKED_ABSENT",
+        message: checkedIn
+            ? `Marked ${checkIn.name} present for ${eventSession.name}.`
+            : `Marked ${checkIn.name} absent for ${eventSession.name}.`,
+        checkIn,
+    };
+};
