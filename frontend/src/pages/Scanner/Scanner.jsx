@@ -79,6 +79,9 @@ const ERROR_MESSAGES = {
     SESSION_ENDED: "Check-in for this session has ended.",
     EVENT_NOT_STARTED: "Event has not started yet.",
     INVALID_QR: "This QR code is invalid or not recognized.",
+    NOT_REGISTERED: "This participant is NOT registered for the selected event.",
+    INVALID_REGISTRATION: "Registration record found, but participant details are incomplete.",
+    LOOKUP_FAILED: "Failed to verify registration in the database.",
     CHECKIN_DISABLED: "Check-In is not enabled for this event.",
     NO_ACTIVE_SESSION: "There is currently no active check-in session.",
     SESSION_NOT_FOUND: "Session was not found for this event.",
@@ -86,6 +89,13 @@ const ERROR_MESSAGES = {
     EVENT_NOT_FOUND: "Event was not found. Please select a valid event.",
     ALREADY_CHECKED_IN: "Participant is already checked in for this session.",
     INVALID_EVENT_ID: "Invalid Event ID provided.",
+};
+
+const getScanSourceLabel = (scanSource) => {
+    if (scanSource === "acm_card") return "ACM ID Card QR";
+    if (scanSource === "email_qr") return "Email QR Pass";
+    if (scanSource === "manual") return "Manual Entry";
+    return "Direct QR";
 };
 
 function Scanner() {
@@ -102,17 +112,32 @@ function Scanner() {
     // Manual check-in states
     const [manualForm, setManualForm] = useState({
         eventId: localStorage.getItem("last_event_id") || "",
+        memberType: "ace", // 'ace' (ACM Member) | 'non-ace' (Non-ACM)
         participantId: "",
         sessionId: "",
     });
 
     // Optional event selection for admins
     const [eventsList, setEventsList] = useState([]);
+    const [eventsLoaded, setEventsLoaded] = useState(false);
     const [selectedEventObj, setSelectedEventObj] = useState(null);
 
     const html5QrCodeRef = useRef(null);
     const autoResumeTimerRef = useRef(null);
+    const selectedEventIdRef = useRef(localStorage.getItem("last_event_id") || "");
+    const modeRef = useRef("camera");
+    const processingRef = useRef(false);
+    const scanningRef = useRef(false);
+    const handledRouteTokenRef = useRef(null);
     const scannerRegionId = "qr-reader-region";
+
+    useEffect(() => {
+        modeRef.current = mode;
+    }, [mode]);
+
+    useEffect(() => {
+        scanningRef.current = scanning;
+    }, [scanning]);
 
     let currentUser = null;
     try {
@@ -131,8 +156,12 @@ function Scanner() {
                 if (list.length > 0) {
                     const savedId = localStorage.getItem("last_event_id");
                     const matched = list.find((ev) => ev._id === savedId);
-                    const active = matched || list[0];
+                    const evolvex = list.find((ev) =>
+                        String(ev.eventName || "").toLowerCase().includes("evolvex")
+                    );
+                    const active = matched || evolvex || list[0];
                     setSelectedEventObj(active);
+                    selectedEventIdRef.current = active._id;
 
                     const activeSessions = active.checkIn?.sessions || [];
                     const defaultSessionId = activeSessions[0]?.sessionId || "";
@@ -145,16 +174,21 @@ function Scanner() {
                     localStorage.setItem("last_event_id", active._id);
                 } else {
                     setSelectedEventObj(null);
+                    selectedEventIdRef.current = "";
                 }
             })
             .catch((err) => {
                 console.error("Failed to load events for scanner:", err);
+            })
+            .finally(() => {
+                setEventsLoaded(true);
             });
     }, []);
 
     const handleEventChange = (newEventId) => {
         const found = eventsList.find((ev) => ev._id === newEventId);
         setSelectedEventObj(found || null);
+        selectedEventIdRef.current = newEventId || "";
         const defaultSessionId = found?.checkIn?.sessions?.[0]?.sessionId || "";
 
         setManualForm((prev) => ({
@@ -168,12 +202,13 @@ function Scanner() {
         }
     };
 
-    // Handle token from URL if loaded as /checkin/scan/:qrToken
+    // Handle token from URL if loaded as /checkin/scan/:qrToken (wait for events to load so activeEventId is accurate)
     useEffect(() => {
-        if (routeQrToken) {
-            handleScanToken(routeQrToken);
-        }
-    }, [routeQrToken]);
+        if (!routeQrToken || !eventsLoaded) return;
+        if (handledRouteTokenRef.current === routeQrToken) return;
+        handledRouteTokenRef.current = routeQrToken;
+        handleScanToken(routeQrToken);
+    }, [routeQrToken, eventsLoaded]);
 
     const extractToken = (rawText) => {
         if (!rawText) return "";
@@ -192,15 +227,19 @@ function Scanner() {
     };
 
     const handleScanToken = async (rawToken) => {
-        if (processing) return;
-        const token = extractToken(rawToken);
+        if (processingRef.current) return;
+        const rawScan = String(rawToken || "").trim();
+        const token = extractToken(rawScan);
         if (!token) return;
 
+        const activeEventId = selectedEventIdRef.current || manualForm.eventId || null;
+
         try {
+            processingRef.current = true;
             setProcessing(true);
             setScanResult(null);
 
-            const res = await scanCheckIn(token);
+            const res = await scanCheckIn(token, activeEventId, rawScan);
 
             if (res.success) {
                 setScanResult({
@@ -210,6 +249,7 @@ function Scanner() {
                     participant: res.participant,
                     session: res.session,
                     attendance: res.attendance,
+                    verification: res.verification,
                 });
                 setLastScanType("success");
                 playScanSound("success");
@@ -218,7 +258,7 @@ function Scanner() {
         } catch (err) {
             const data = err.response?.data;
             const code = data?.code || "INVALID_QR";
-            const userMsg = ERROR_MESSAGES[code] || data?.message || "Failed to process scan.";
+            const userMsg = data?.message || ERROR_MESSAGES[code] || "Failed to process scan.";
 
             if (code === "ALREADY_CHECKED_IN") {
                 setScanResult({
@@ -228,6 +268,7 @@ function Scanner() {
                     participant: data?.participant,
                     session: data?.session,
                     attendance: data?.attendance,
+                    verification: data?.verification,
                 });
                 setLastScanType("warning");
                 playScanSound("warning");
@@ -235,21 +276,30 @@ function Scanner() {
             } else {
                 setScanResult({
                     type: "error",
-                    title: "Check-In Failed",
+                    title: code === "NOT_REGISTERED" ? "Not Registered" : "Check-In Failed",
                     message: userMsg,
+                    participant: data?.participant,
+                    verification: data?.verification,
                 });
                 setLastScanType("error");
                 playScanSound("error");
                 toast.error(userMsg);
             }
         } finally {
+            processingRef.current = false;
             setProcessing(false);
             if (autoResumeTimerRef.current) {
                 clearTimeout(autoResumeTimerRef.current);
+                autoResumeTimerRef.current = null;
             }
-            autoResumeTimerRef.current = setTimeout(() => {
-                resumeScanner();
-            }, 2500);
+            // Only auto-resume when actively scanning in camera mode
+            if (modeRef.current === "camera" && scanningRef.current) {
+                autoResumeTimerRef.current = setTimeout(() => {
+                    if (modeRef.current === "camera" && scanningRef.current) {
+                        resumeScanner();
+                    }
+                }, 2500);
+            }
         }
     };
 
@@ -321,6 +371,10 @@ function Scanner() {
     };
 
     const stopScanner = async () => {
+        if (autoResumeTimerRef.current) {
+            clearTimeout(autoResumeTimerRef.current);
+            autoResumeTimerRef.current = null;
+        }
         if (html5QrCodeRef.current) {
             try {
                 if (html5QrCodeRef.current.isScanning) {
@@ -329,9 +383,11 @@ function Scanner() {
             } catch (err) {
                 console.error("Camera stop error:", err);
             } finally {
+                scanningRef.current = false;
                 setScanning(false);
             }
         } else {
+            scanningRef.current = false;
             setScanning(false);
         }
     };
@@ -353,9 +409,9 @@ function Scanner() {
             clearTimeout(autoResumeTimerRef.current);
             autoResumeTimerRef.current = null;
         }
-        if (processing || startingScanner) return;
+        if (modeRef.current !== "camera" || processingRef.current || startingScanner) return;
         setScanResult(null);
-        if (html5QrCodeRef.current && scanning) {
+        if (html5QrCodeRef.current && scanningRef.current) {
             try {
                 html5QrCodeRef.current.resume();
             } catch (e) {
@@ -384,7 +440,7 @@ function Scanner() {
     // Manual Submit
     const handleManualSubmit = async (e) => {
         e.preventDefault();
-        if (processing) return;
+        if (processingRef.current) return;
 
         const trimmedEventId = manualForm.eventId.trim();
         const trimmedParticipantId = manualForm.participantId.trim();
@@ -396,7 +452,11 @@ function Scanner() {
         }
 
         if (!trimmedParticipantId) {
-            toast.error("Participant ID or Email is required.");
+            toast.error(
+                manualForm.memberType === "ace"
+                    ? "ACM ID is required."
+                    : "Regd ID is required."
+            );
             return;
         }
 
@@ -406,6 +466,7 @@ function Scanner() {
         }
 
         try {
+            processingRef.current = true;
             setProcessing(true);
             setScanResult(null);
 
@@ -415,6 +476,7 @@ function Scanner() {
                 eventId: trimmedEventId,
                 participantId: trimmedParticipantId,
                 sessionId: trimmedSessionId,
+                memberType: manualForm.memberType,
             });
 
             if (res.success) {
@@ -425,6 +487,7 @@ function Scanner() {
                     participant: res.participant,
                     session: res.session,
                     attendance: res.attendance,
+                    verification: res.verification,
                 });
                 setLastScanType("success");
                 setManualForm((prev) => ({
@@ -437,7 +500,7 @@ function Scanner() {
         } catch (err) {
             const data = err.response?.data;
             const code = data?.code || "ERROR";
-            const userMsg = (code && ERROR_MESSAGES[code]) || data?.message || "Failed to process manual check-in.";
+            const userMsg = data?.message || (code && ERROR_MESSAGES[code]) || "Failed to process manual check-in.";
 
             if (code === "ALREADY_CHECKED_IN") {
                 setScanResult({
@@ -447,6 +510,7 @@ function Scanner() {
                     participant: data?.participant,
                     session: data?.session,
                     attendance: data?.attendance,
+                    verification: data?.verification,
                 });
                 setLastScanType("warning");
                 toast.error(userMsg);
@@ -455,11 +519,14 @@ function Scanner() {
                     type: "error",
                     title: "Manual Check-In Failed",
                     message: userMsg,
+                    participant: data?.participant,
+                    verification: data?.verification,
                 });
                 setLastScanType("error");
                 toast.error(userMsg);
             }
         } finally {
+            processingRef.current = false;
             setProcessing(false);
         }
     };
@@ -485,6 +552,7 @@ function Scanner() {
                         <button
                             className={mode === "camera" ? "mode-btn active" : "mode-btn"}
                             onClick={() => {
+                                modeRef.current = "camera";
                                 setMode("camera");
                                 setScanResult(null);
                             }}
@@ -494,6 +562,7 @@ function Scanner() {
                         <button
                             className={mode === "manual" ? "mode-btn active" : "mode-btn"}
                             onClick={() => {
+                                modeRef.current = "manual";
                                 stopScanner();
                                 setMode("manual");
                                 setScanResult(null);
@@ -508,6 +577,23 @@ function Scanner() {
                 <div className="scanner-content-grid">
                     {/* Left/Scanner Box */}
                     <div className="scanner-panel">
+                        {eventsList.length > 0 && (
+                            <div className="scanner-event-bar">
+                                <label htmlFor="scanner-event-select">Active Event</label>
+                                <select
+                                    id="scanner-event-select"
+                                    value={manualForm.eventId}
+                                    onChange={(e) => handleEventChange(e.target.value)}
+                                >
+                                    {eventsList.map((ev) => (
+                                        <option key={ev._id} value={ev._id}>
+                                            {ev.eventName} ({new Date(ev.eventDate).toLocaleDateString()})
+                                        </option>
+                                    ))}
+                                </select>
+                            </div>
+                        )}
+
                         <div className="camera-section" style={{ display: mode === "camera" ? "block" : "none" }}>
                             <div className="camera-viewport-wrap">
                                 <div id={scannerRegionId} className="qr-viewport"></div>
@@ -577,6 +663,7 @@ function Scanner() {
                                 <Button
                                     variant="secondary"
                                     onClick={() => {
+                                        modeRef.current = "manual";
                                         stopScanner();
                                         setMode("manual");
                                     }}
@@ -590,7 +677,7 @@ function Scanner() {
                             <form className="manual-form" onSubmit={handleManualSubmit}>
                                 <h2>Manual Check-In</h2>
                                 <p className="helper-text">
-                                    Support both ACM members (Reg No) and non-ACM participants (Email).
+                                    Select whether the participant is an ACM member or Non-ACM, then enter their ID.
                                 </p>
 
                                 {eventsList.length > 0 ? (
@@ -622,9 +709,47 @@ function Scanner() {
                                     />
                                 )}
 
+                                <div className="input-group">
+                                    <label>Participant Type</label>
+                                    <div className="member-type-toggle" role="radiogroup" aria-label="Participant Type">
+                                        <button
+                                            type="button"
+                                            className={manualForm.memberType === "ace" ? "member-type-btn active" : "member-type-btn"}
+                                            onClick={() => {
+                                                setManualForm((prev) => ({
+                                                    ...prev,
+                                                    memberType: "ace",
+                                                    participantId: "",
+                                                }));
+                                                setScanResult(null);
+                                            }}
+                                        >
+                                            ACM Member
+                                        </button>
+                                        <button
+                                            type="button"
+                                            className={manualForm.memberType === "non-ace" ? "member-type-btn active" : "member-type-btn"}
+                                            onClick={() => {
+                                                setManualForm((prev) => ({
+                                                    ...prev,
+                                                    memberType: "non-ace",
+                                                    participantId: "",
+                                                }));
+                                                setScanResult(null);
+                                            }}
+                                        >
+                                            Non-ACM
+                                        </button>
+                                    </div>
+                                </div>
+
                                 <Input
-                                    label="Participant ID"
-                                    placeholder="Enter Registration No or Email address"
+                                    label={manualForm.memberType === "ace" ? "ACM ID" : "Regd ID"}
+                                    placeholder={
+                                        manualForm.memberType === "ace"
+                                            ? "Enter ACM ID (e.g. 25ACMB001 or 25ACEB001)"
+                                            : "Enter Regd ID (e.g. 24B91A0501)"
+                                    }
                                     value={manualForm.participantId}
                                     onChange={(e) =>
                                         setManualForm({
@@ -692,6 +817,40 @@ function Scanner() {
                                         <p className="result-msg">{scanResult.message}</p>
                                     </div>
                                 </div>
+
+                                {scanResult.verification && (
+                                    <div className="verification-badges">
+                                        <span
+                                            className={`v-badge ${
+                                                scanResult.verification.isRegistered
+                                                    ? "registered"
+                                                    : "not-registered"
+                                            }`}
+                                        >
+                                            {scanResult.verification.isRegistered
+                                                ? "Registered ✓"
+                                                : "Not Registered ✗"}
+                                        </span>
+
+                                        {scanResult.verification.isMember !== null && (
+                                            <span
+                                                className={`v-badge ${
+                                                    scanResult.verification.isMember
+                                                        ? "member"
+                                                        : "non-member"
+                                                }`}
+                                            >
+                                                {scanResult.verification.isMember
+                                                    ? "ACM Member"
+                                                    : "Non-ACM"}
+                                            </span>
+                                        )}
+
+                                        <span className="v-badge source">
+                                            {getScanSourceLabel(scanResult.verification.scanSource)}
+                                        </span>
+                                    </div>
+                                )}
 
                                 {scanResult.participant && (
                                     <div className="participant-info-block">

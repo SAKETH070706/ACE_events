@@ -22,6 +22,7 @@ import {
     initializeCheckIn,
     getEventCheckIns,
     getParticipantQr,
+    updateSessionAttendance,
 } from "../../services/checkInApi";
 import Loader from "../../components/ui/Loader/Loader";
 import { buildPreviewVariables } from "../../utils/templates";
@@ -114,6 +115,9 @@ function EventDetails() {
     const [selectedQrParticipant, setSelectedQrParticipant] = useState(null);
     const [qrImageUrl, setQrImageUrl] = useState("");
     const [loadingQr, setLoadingQr] = useState(false);
+    const [updatingAttendanceKey, setUpdatingAttendanceKey] = useState("");
+    const [selectedRecordsSession, setSelectedRecordsSession] = useState("all");
+    const [sessionStatusFilter, setSessionStatusFilter] = useState("all"); // 'all' | 'present' | 'absent'
 
     const automationStatus = event?.automation?.status;
 
@@ -121,10 +125,10 @@ function EventDetails() {
         automationStatus === "Running"
             ? "Processing"
             : automationStatus === "Completed"
-            ? "Completed"
-            : automationStatus === "Failed"
-            ? "Partially Completed"
-            : event?.status || "Draft";
+                ? "Completed"
+                : automationStatus === "Failed"
+                    ? "Partially Completed"
+                    : event?.status || "Draft";
 
     const fetchEvent = async () => {
         try {
@@ -539,13 +543,13 @@ function EventDetails() {
             const updatedSessions = checkInSessions.map((s) =>
                 s.sessionId === editingSessionId
                     ? {
-                          ...s,
-                          sessionId: newSession.sessionId.trim(),
-                          name: newSession.name.trim(),
-                          date: newSession.date.trim(),
-                          startTime: newSession.startTime.trim(),
-                          endTime: newSession.endTime.trim(),
-                      }
+                        ...s,
+                        sessionId: newSession.sessionId.trim(),
+                        name: newSession.name.trim(),
+                        date: newSession.date.trim(),
+                        startTime: newSession.startTime.trim(),
+                        endTime: newSession.endTime.trim(),
+                    }
                     : s
             );
 
@@ -719,15 +723,75 @@ function EventDetails() {
         link.click();
     };
 
+    const handleToggleSessionAttendance = async (record, session, nextCheckedIn) => {
+        const key = `${record._id}:${session.sessionId}`;
+        if (updatingAttendanceKey === key) return;
+
+        try {
+            setUpdatingAttendanceKey(key);
+            const res = await updateSessionAttendance({
+                eventId: event._id,
+                participantId: record.participantId,
+                sessionId: session.sessionId,
+                checkedIn: nextCheckedIn,
+            });
+
+            if (res.success && res.checkIn) {
+                setCheckInRecords((prev) =>
+                    prev.map((item) => (item._id === res.checkIn._id ? res.checkIn : item))
+                );
+                toast.success(
+                    res.message ||
+                        (nextCheckedIn
+                            ? `Marked ${record.name} present.`
+                            : `Marked ${record.name} absent.`)
+                );
+            }
+        } catch (error) {
+            toast.error(
+                error.response?.data?.message || "Failed to update attendance."
+            );
+        } finally {
+            setUpdatingAttendanceKey("");
+        }
+    };
+
+    const tableSessions = event?.checkIn?.sessions?.length
+        ? event.checkIn.sessions
+        : (checkInRecords[0]?.sessions || []);
+
+    const visibleSessions =
+        selectedRecordsSession === "all"
+            ? tableSessions
+            : tableSessions.filter((s) => s.sessionId === selectedRecordsSession);
+
+    const getSessionPresentCount = (sessionId) =>
+        checkInRecords.filter((rec) =>
+            rec.sessions?.some((s) => s.sessionId === sessionId && s.checkedIn)
+        ).length;
+
     const filteredRecords = checkInRecords.filter((rec) => {
-        if (!recordsSearch) return true;
-        const q = recordsSearch.toLowerCase();
-        return (
-            rec.name?.toLowerCase().includes(q) ||
-            rec.email?.toLowerCase().includes(q) ||
-            rec.participantId?.toLowerCase().includes(q) ||
-                        rec.memberType?.toLowerCase().includes(q)
-        );
+        if (recordsSearch) {
+            const q = recordsSearch.toLowerCase();
+            const matchesSearch =
+                rec.name?.toLowerCase().includes(q) ||
+                rec.email?.toLowerCase().includes(q) ||
+                rec.participantId?.toLowerCase().includes(q) ||
+                rec.memberType?.toLowerCase().includes(q);
+            if (!matchesSearch) return false;
+        }
+
+        if (selectedRecordsSession !== "all" && sessionStatusFilter !== "all") {
+            const isPresent = Boolean(
+                rec.sessions?.some(
+                    (s) => s.sessionId === selectedRecordsSession && s.checkedIn
+                )
+            );
+            if (sessionStatusFilter === "present" && !isPresent) return false;
+            if (sessionStatusFilter === "absent" && isPresent) return false;
+        }
+
+        return true;
     });
 
     const aceCount = checkInRecords.filter((r) => r.memberType === "ace").length;
@@ -1192,13 +1256,13 @@ function EventDetails() {
                                     <h4>Universal Participant Identity Model:</h4>
                                     <ul>
                                         <li>
-                                            <strong>ACE Members:</strong> Require <code>ACE ID</code>. Identified by <code>participantId = ACE ID</code>.
+                                            <strong>ACM Members:</strong> Scanned via their ACM ID card QR (<code>/verify/&lt;id&gt;</code>) or initialized with <code>ACM ID / ACE ID</code>.
                                         </li>
                                         <li>
-                                            <strong>Non-ACE Participants:</strong> No ACE ID required. Identified by <code>participantId = email</code>.
+                                            <strong>Non-ACM Participants:</strong> Scanned via their emailed QR pass (<code>/checkin/scan/&lt;token&gt;</code>). Identified by <code>email</code>.
                                         </li>
                                         <li>
-                                            <strong>Check-In File Columns:</strong> Required: <code>Name, Email</code>. Optional: <code>ACE ID</code>.
+                                            <strong>Check-In File Columns:</strong> Required: <code>Name, Email</code>. Optional: <code>ACM ID / ACE ID, Verify ID, Member Status</code>.
                                         </li>
                                     </ul>
                                 </div>
@@ -1329,6 +1393,56 @@ function EventDetails() {
                                     </div>
                                 </div>
 
+                                {/* Session-Wise Filter Bar */}
+                                {tableSessions.length > 0 && checkInRecords.length > 0 && (
+                                    <div className="session-filter-bar">
+                                        <div className="session-filter-pills">
+                                            <button
+                                                type="button"
+                                                className={`session-pill ${selectedRecordsSession === "all" ? "active" : ""}`}
+                                                onClick={() => {
+                                                    setSelectedRecordsSession("all");
+                                                    setSessionStatusFilter("all");
+                                                }}
+                                            >
+                                                All Sessions
+                                            </button>
+                                            {tableSessions.map((s) => {
+                                                const label = s.name || s.sessionName || s.sessionId;
+                                                const present = getSessionPresentCount(s.sessionId);
+                                                return (
+                                                    <button
+                                                        type="button"
+                                                        key={s.sessionId}
+                                                        className={`session-pill ${selectedRecordsSession === s.sessionId ? "active" : ""}`}
+                                                        onClick={() => {
+                                                            setSelectedRecordsSession(s.sessionId);
+                                                            setSessionStatusFilter("all");
+                                                        }}
+                                                    >
+                                                        {label} <span>{present}/{checkInRecords.length}</span>
+                                                    </button>
+                                                );
+                                            })}
+                                        </div>
+
+                                        {selectedRecordsSession !== "all" && (
+                                            <div className="session-status-pills">
+                                                {["all", "present", "absent"].map((st) => (
+                                                    <button
+                                                        type="button"
+                                                        key={st}
+                                                        className={`status-filter-pill ${sessionStatusFilter === st ? `active ${st}` : ""}`}
+                                                        onClick={() => setSessionStatusFilter(st)}
+                                                    >
+                                                        {st === "all" ? "All" : st === "present" ? "Present" : "Absent"}
+                                                    </button>
+                                                ))}
+                                            </div>
+                                        )}
+                                    </div>
+                                )}
+
                                 {/* Search Bar */}
                                 <div className="search-bar-wrap">
                                     <FaSearch className="search-icon" />
@@ -1355,6 +1469,11 @@ function EventDetails() {
                                                     <th>Email</th>
                                                     <th>Type</th>
                                                     <th>Participant ID</th>
+                                                    {visibleSessions.map((s) => (
+                                                        <th key={s.sessionId}>
+                                                            {s.name || s.sessionName || s.sessionId}
+                                                        </th>
+                                                    ))}
                                                     <th>Attended</th>
                                                     <th>Percentage</th>
                                                     <th>Eligibility</th>
@@ -1374,6 +1493,56 @@ function EventDetails() {
                                                             </span>
                                                         </td>
                                                         <td className="mono-text">{rec.participantId}</td>
+                                                        {visibleSessions.map((s) => {
+                                                            const sAtt = rec.sessions?.find(
+                                                                (sess) => sess.sessionId === s.sessionId
+                                                            );
+                                                            const isPresent = Boolean(sAtt?.checkedIn);
+                                                            const cellKey = `${rec._id}:${s.sessionId}`;
+                                                            const isSaving = updatingAttendanceKey === cellKey;
+                                                            const methodLabel = sAtt?.method === "qr" ? "QR" : "Manual";
+                                                            const timeLabel = sAtt?.checkedInAt
+                                                                ? new Date(sAtt.checkedInAt).toLocaleTimeString("en-IN", {
+                                                                      timeZone: "Asia/Kolkata",
+                                                                      hour: "2-digit",
+                                                                      minute: "2-digit",
+                                                                  })
+                                                                : "";
+                                                            const titleText = isPresent
+                                                                ? `Present (${methodLabel}${timeLabel ? ` · ${timeLabel}` : ""}) — Click to mark Absent`
+                                                                : "Absent — Click to mark Present";
+
+                                                            return (
+                                                                <td key={s.sessionId}>
+                                                                    <div className="session-cell-wrap">
+                                                                        <button
+                                                                            type="button"
+                                                                            className={`session-toggle-btn ${isPresent ? "present" : "absent"}`}
+                                                                            title={titleText}
+                                                                            disabled={isSaving}
+                                                                            onClick={() =>
+                                                                                handleToggleSessionAttendance(
+                                                                                    rec,
+                                                                                    s,
+                                                                                    !isPresent
+                                                                                )
+                                                                            }
+                                                                        >
+                                                                            {isSaving
+                                                                                ? "Saving..."
+                                                                                : isPresent
+                                                                                  ? "✓ Present"
+                                                                                  : "Mark Present"}
+                                                                        </button>
+                                                                        {isPresent && (
+                                                                            <span className="session-method-meta">
+                                                                                {methodLabel}{timeLabel ? ` · ${timeLabel}` : ""}
+                                                                            </span>
+                                                                        )}
+                                                                    </div>
+                                                                </td>
+                                                            );
+                                                        })}
                                                         <td>
                                                             {rec.attendedSessions} / {rec.totalSessions}
                                                         </td>
@@ -1678,13 +1847,12 @@ function EventDetails() {
                                             <div
                                                 className="progress-fill"
                                                 style={{
-                                                    width: `${
-                                                        event.automation.totalParticipants === 0
-                                                            ? 0
-                                                            : (event.automation.processed /
-                                                                  event.automation.totalParticipants) *
-                                                              100
-                                                    }%`,
+                                                    width: `${event.automation.totalParticipants === 0
+                                                        ? 0
+                                                        : (event.automation.processed /
+                                                            event.automation.totalParticipants) *
+                                                        100
+                                                        }%`,
                                                 }}
                                             />
                                         </div>
@@ -1693,10 +1861,10 @@ function EventDetails() {
                                             {event.automation.totalParticipants === 0
                                                 ? 0
                                                 : Math.round(
-                                                      (event.automation.processed /
-                                                          event.automation.totalParticipants) *
-                                                          100
-                                                  )}
+                                                    (event.automation.processed /
+                                                        event.automation.totalParticipants) *
+                                                    100
+                                                )}
                                             %
                                         </p>
 
@@ -1717,10 +1885,10 @@ function EventDetails() {
                                                 {automationStatus === "Running"
                                                     ? "Running..."
                                                     : running
-                                                    ? "Starting..."
-                                                    : automationFinished
-                                                    ? "Completed ✓"
-                                                    : "Run Automation"}
+                                                        ? "Starting..."
+                                                        : automationFinished
+                                                            ? "Completed ✓"
+                                                            : "Run Automation"}
                                             </Button>
                                         </div>
                                     </div>

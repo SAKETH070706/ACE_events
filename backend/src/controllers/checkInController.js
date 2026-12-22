@@ -6,6 +6,7 @@ import {
     generateParticipantQr,
     processCheckIn,
     processManualCheckIn,
+    setSessionAttendance,
 } from "../services/checkInService.js";
 
 import { getRecipients } from "../services/recipientService.js";
@@ -223,9 +224,9 @@ export const getParticipantQr = async (req, res) => {
  */
 export const scanCheckIn = async (req, res) => {
     try {
-        const { qrToken } = req.body;
+        const { qrToken, eventId, rawScan } = req.body;
 
-        if (!qrToken) {
+        if (!qrToken && !rawScan) {
             return res.status(400).json({
                 success: false,
                 message: "QR token is required.",
@@ -234,6 +235,8 @@ export const scanCheckIn = async (req, res) => {
 
         const result = await processCheckIn({
             qrToken,
+            eventId,
+            rawScan,
         });
 
         /*
@@ -279,6 +282,7 @@ export const manualCheckIn = async (req, res) => {
             eventId,
             participantId,
             sessionId,
+            memberType,
         } = req.body;
 
         if (!eventId || !participantId || !sessionId) {
@@ -294,6 +298,7 @@ export const manualCheckIn = async (req, res) => {
                 eventId,
                 participantId,
                 sessionId,
+                memberType,
             });
 
         if (!result.success) {
@@ -312,6 +317,51 @@ export const manualCheckIn = async (req, res) => {
             message:
                 error.message ||
                 "Failed to process manual check-in.",
+        });
+    }
+};
+
+
+/*
+ * Admin-only session-wise Present / Absent toggle.
+ * Updates the CheckIn record directly without affecting QR scanning.
+ */
+export const toggleSessionAttendance = async (req, res) => {
+    try {
+        const { eventId } = req.params;
+        const { participantId, sessionId, checkedIn } = req.body;
+
+        if (!eventId || !participantId || !sessionId || typeof checkedIn !== "boolean") {
+            return res.status(400).json({
+                success: false,
+                message:
+                    "Event ID, participant ID, session ID, and boolean checkedIn are required.",
+            });
+        }
+
+        const result = await setSessionAttendance({
+            eventId,
+            participantId,
+            sessionId,
+            checkedIn,
+        });
+
+        if (!result.success) {
+            return res.status(400).json(result);
+        }
+
+        return res.status(200).json(result);
+    } catch (error) {
+        console.error(
+            "Toggle session attendance error:",
+            error
+        );
+
+        return res.status(500).json({
+            success: false,
+            message:
+                error.message ||
+                "Failed to update attendance.",
         });
     }
 };

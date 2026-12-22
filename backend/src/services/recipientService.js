@@ -16,6 +16,12 @@ import sheets from "../config/googleSheets.js";
 
 import { extractGoogleId } from "../utils/eventHelpers.js";
 
+import {
+    cleanMemberId,
+    parseScannedQr,
+    resolveIsMember,
+} from "../utils/participantHelpers.js";
+
 
 // --------------------------------------------------
 // Normalize field names
@@ -86,6 +92,16 @@ export const normalizePeople = (records = []) => {
             UNIFIED_HEADER_ALIASES.aceId
         );
 
+        const rawVerifyId = findField(
+            record,
+            UNIFIED_HEADER_ALIASES.verifyId
+        );
+
+        const rawMemberStatus = findField(
+            record,
+            UNIFIED_HEADER_ALIASES.memberStatus
+        );
+
         const name = findField(
             record,
             UNIFIED_HEADER_ALIASES.name
@@ -141,11 +157,22 @@ export const normalizePeople = (records = []) => {
         // any case mismatch).
         // ------------------------------------------
 
-        const normalizedAceId = String(aceId || "").trim().toUpperCase();
+        const normalizedAceId = cleanMemberId(aceId);
 
-        const memberType = normalizedAceId ? "ace" : "non-ace";
+        const isMember = resolveIsMember({
+            acmId: normalizedAceId,
+            memberStatus: rawMemberStatus,
+        });
+
+        const memberType = isMember ? "ace" : "non-ace";
 
         const participantId = normalizedAceId ? normalizedAceId : email;
+
+        const parsedVerify = parseScannedQr(rawVerifyId);
+        const verifyId =
+            parsedVerify.scanSource === "acm_card"
+                ? parsedVerify.token
+                : (rawVerifyId ? String(rawVerifyId).trim() : null);
 
 
         // ------------------------------------------
@@ -155,9 +182,13 @@ export const normalizePeople = (records = []) => {
         people.push({
             participantId,
 
-            aceId: normalizedAceId || null,
+            aceId: isMember ? (normalizedAceId || null) : null,
 
             memberType,
+
+            isMember,
+
+            verifyId: verifyId || null,
 
             name: name || email.split("@")[0],
 
@@ -260,6 +291,7 @@ export const getRecipients = async ({
             participantId: doc.participantId,
             aceId: doc.aceId || null,
             memberType: doc.memberType,
+            verifyId: doc.verifyId || null,
             name: doc.name,
             email: doc.email,
             branch: "",

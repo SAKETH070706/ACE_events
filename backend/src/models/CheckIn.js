@@ -71,7 +71,45 @@ const checkInSchema = new mongoose.Schema(
         },
 
         /*
+         * Optional college registration number (Regd ID),
+         * used for manual check-in of non-ACM participants.
+         */
+        regNo: {
+            type: String,
+            default: null,
+            trim: true,
+            uppercase: true,
+        },
+
+        /*
+         * Optional ACM / ID card verification ID extracted from
+         * QR verification URLs (e.g. https://.../verify/<id>).
+         * Non-unique globally so the same ACM ID card can be used
+         * across multiple events.
+         */
+        verifyId: {
+            type: String,
+            default: null,
+            trim: true,
+        },
+
+        /*
+         * Raw/normalized ACM or registration status metadata.
+         */
+        isRegistered: {
+            type: Boolean,
+            default: true,
+        },
+
+        registrationSource: {
+            type: String,
+            enum: ["csv", "excel", "googleSheet", "manual", null],
+            default: null,
+        },
+
+        /*
          * Helps us know which type of participant this is.
+         * "ace" = ACM/ACE Member, "non-ace" = Non-Member
          */
         memberType: {
             type: String,
@@ -146,6 +184,33 @@ checkInSchema.index(
     },
     {
         unique: true,
+    }
+);
+
+checkInSchema.index(
+    {
+        eventId: 1,
+        verifyId: 1,
+    },
+    {
+        sparse: true,
+    }
+);
+
+checkInSchema.index(
+    {
+        eventId: 1,
+        regNo: 1,
+    },
+    {
+        sparse: true,
+    }
+);
+
+checkInSchema.index(
+    {
+        eventId: 1,
+        email: 1,
     }
 );
 

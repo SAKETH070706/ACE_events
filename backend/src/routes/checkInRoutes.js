@@ -6,6 +6,7 @@ import {
     getParticipantQr,
     scanCheckIn,
     manualCheckIn,
+    toggleSessionAttendance,
 } from "../controllers/checkInController.js";
 
 import dataUpload from "../middleware/dataUploadMiddleware.js";
@@ -46,6 +47,13 @@ router.get(
     protect,
     adminOnly,
     getParticipantQr
+);
+
+router.patch(
+    "/:eventId/attendance",
+    protect,
+    adminOnly,
+    toggleSessionAttendance
 );
 
 

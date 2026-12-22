@@ -127,6 +127,33 @@ export const UNIFIED_HEADER_ALIASES = {
         "ace id",
         "aceid",
         "ace_id",
+        "acm id",
+        "acmid",
+        "acm_id",
+        "membership id",
+        "member id",
+    ],
+
+    verifyId: [
+        "verify id",
+        "verifyid",
+        "verify_id",
+        "card id",
+        "acm card id",
+        "pass id",
+        "verification id",
+        "verify url",
+        "id card url",
+    ],
+
+    memberStatus: [
+        "is acm member",
+        "is member",
+        "acm member",
+        "member status",
+        "member type",
+        "membership status",
+        "member",
     ],
 
     name: [

@@ -1,6 +1,8 @@
 import express from "express";
 import cors from "cors";
 import dotenv from "dotenv";
+import path from "path";
+import { fileURLToPath } from "url";
 import eventRoutes from "./routes/eventRoutes.js";
 import certificateRoutes from "./routes/certificateRoutes.js";
 import errorMiddleware from "./middleware/errorMiddleware.js";
@@ -12,8 +14,11 @@ import authRoutes from "./routes/authRoutes.js";
 import marketingRoutes from "./routes/marketingRoutes.js";
 import checkInRoutes from "./routes/checkInRoutes.js";
 
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
 dns.setServers(["8.8.8.8", "8.8.4.4"]);
-dotenv.config();
+dotenv.config({ path: path.resolve(__dirname, "../.env") });
 
 const app = express();
 
@@ -64,5 +69,5 @@ app.use(errorMiddleware);
 
 
 app.listen(PORT, () => {
-  console.log(`Server is running on port ${PORT}`);
+    console.log(`Server is running on port ${PORT}`);
 });
